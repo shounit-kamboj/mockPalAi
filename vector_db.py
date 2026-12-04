@@ -24,18 +24,18 @@ class QdrantStorage:
             limit=top_k,
         ).points
 
-    # Old PDF search; delete with rag_query_pdf_ai in step 6.
-    def search(self, query_vector, top_k: int = 5):
-        contexts = []
-        sources = set()
-        for point in self._query(query_vector, top_k):
-            payload = point.payload or {}
-            text = payload.get("text", "")
-            if text:
-                contexts.append(text)
-                sources.add(payload.get("source", ""))
-        return {"contexts": contexts, "sources": list(sources)}
+
 
     # Returns each hit's full payload plus its similarity score (higher = closer).
     def search_questions(self, query_vector, top_k: int = 5) -> list[dict]:
-        return [{**(point.payload or {}), "score": point.score} for point in self._query(query_vector, top_k)]
+        hits = []
+        for point in self._query(query_vector, top_k):
+            payload = point.payload or {}
+            point_id = str(point.id) if point.id is not None else None
+            payload_id = payload.get("id")
+            hit_id = str(payload_id) if payload_id is not None else point_id
+            hit = {**payload, "score": point.score}
+            if hit_id is not None:
+                hit["id"] = hit_id
+            hits.append(hit)
+        return hits

@@ -1,6 +1,5 @@
 import logging
 import os
-import uuid
 import json
 import inngest
 import inngest.fast_api
@@ -8,18 +7,15 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from inngest.experimental import ai
 
-# Removed unused imports: aiohttp.payload, openai...message, requests.adapters, datetime.
-# They were never used, and aiohttp/requests aren't in pyproject.toml.
 
-from data_loader import load_and_chunk_pdf, embed_text, read_questions_json, read_pdf_text, chunk_resume
+
+from data_loader import embed_text, read_questions_json, read_pdf_text, chunk_resume
 from vector_db import QdrantStorage
 from custom_types import (
     RAGUpsertResult,
-    RAGSearchResult,
-    RAGChunkAndSrc,
     RagQuestion,
     RagQuestions, ResumeChunks,
-    RetrievedQuestions, InterviewQuestion,Interview
+    RetrievedQuestions, Interview
 )
 
 load_dotenv()
@@ -38,6 +34,12 @@ BATCH_SIZE = 200
 QUESTIONS_COLLECTION = "questions"
 TOP_K_PER_SEARCH = 10
 FINAL_QUESTIONS = 30
+
+
+def normalize_question_id(raw_id: str | None) -> str:
+    if raw_id is None:
+        return ""
+    return str(raw_id).strip().strip("[]").strip()
 
 
 # =====================================================================================
@@ -86,84 +88,6 @@ async def rag_ingest_questions(ctx: inngest.Context):
 
     return {"ingested": total}
 
-
-# =====================================================================================
-# OLD: PDF ingest. Keep until the new flow works, then delete
-# (resumes are not stored in Qdrant in the new design)
-# =====================================================================================
-@inngest_client.create_function(
-    fn_id="RAG: ingest PDF",
-    trigger=inngest.TriggerEvent(event="rag/pdf_ingest"),
-)
-async def rag_ingest_pdf(ctx: inngest.Context):
-    def _load(ctx: inngest.Context) -> RAGChunkAndSrc:
-        pdf_path = ctx.event.data["pdf_path"]
-        source_id = ctx.event.data.get("source_id", pdf_path)
-        chunks = load_and_chunk_pdf(pdf_path)
-        return RAGChunkAndSrc(chunk=chunks, source_id=source_id)
-
-    def _upsert(chunks_and_src: RAGChunkAndSrc) -> RAGUpsertResult:
-        chunks = chunks_and_src.chunk
-        source_id = chunks_and_src.source_id
-        vecs = embed_text(chunks)
-        ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{i}")) for i in range(len(chunks))]
-        payload = [{"source": source_id, "text": chunks[i]} for i in range(len(chunks))]
-        QdrantStorage().upsert(ids, vecs, payload)
-        return RAGUpsertResult(ingested=len(chunks))
-
-    chunks_and_src = await ctx.step.run("load_and_chunk", lambda: _load(ctx), output_type=RAGChunkAndSrc)
-    ingested = await ctx.step.run("embed_and_upsert", lambda: _upsert(chunks_and_src), output_type=RAGUpsertResult)
-
-    return ingested.model_dump()
-
-
-# =====================================================================================
-# OLD: PDF query. This becomes the interview function in steps 3-5:
-#   event data: resume + JD (instead of "question")
-#   search:     the "questions" collection (instead of "docs")
-#   prompt:     retrieved questions + full resume/JD, ask for tailored questions with source ids
-# Keep as-is until the new interview function works.
-# =====================================================================================
-@inngest_client.create_function(
-    fn_id="RAG: Query_ PDF",
-    trigger=inngest.TriggerEvent(event="rag/query_pdf_ai"),
-)
-async def rag_query_pdf_ai(ctx: inngest.Context):
-    def _search(question: str, top_k: int):
-        query_vector = embed_text([question])[0]
-        store = QdrantStorage()
-        found = store.search(query_vector, top_k)
-        return RAGSearchResult(contexts=found["contexts"], sources=found["sources"])
-
-    question = ctx.event.data["question"]
-    top_k = ctx.event.data.get("top_k", 30)  # the default lives HERE, not in _search
-
-    found = await ctx.step.run("search", lambda: _search(question, top_k), output_type=RAGSearchResult)
-    context_block = "\n\n".join(f"-{c}" for c in found.contexts)
-    user_content = (
-        "use the following context to interview the user like you are an expert hiring manager in this profession.\n\n"
-        f"{context_block}\n\n"
-        f"user question: {question}\n"  # fixed: newline so the next sentence doesn't run into the question
-        "ask questions in a professional and serious manner"
-    )
-
-    adapter = ai.openai.Adapter(auth_key=os.getenv("OPENAI_API_KEY"), model="gpt-4o-mini")
-    response = await ctx.step.ai.infer(
-        "llm-answer",
-        adapter=adapter,
-        body={
-            "max_tokens": 10000,
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": "You are an interviewer who only asks questions based on the context provided."},
-                {"role": "user", "content": user_content},
-            ],
-        },
-    )
-
-    answer = response["choices"][0]["message"]["content"].strip()
-    return {"answer": answer, "sources": found.sources, "num_contexts": len(found.contexts)}
-
 @inngest_client.create_function(
     fn_id="RAG: interview",
     trigger=inngest.TriggerEvent(event="rag/interview_start"),
@@ -174,21 +98,44 @@ async def rag_interview(ctx: inngest.Context):
         resume_path = ctx.event.data["resume_path"]
         text = read_pdf_text(resume_path)
         chunks = chunk_resume(text)
+        logging.getLogger("uvicorn").info(
+            "RAG interview load: resume_path=%s chunk_count=%d",
+            resume_path,
+            len(chunks),
+        )
         return ResumeChunks(chunks=chunks, full_text=text)
 
     def _retrieve(chunks: list[str], jd_text: str) -> RetrievedQuestions:
         store = QdrantStorage(collection=QUESTIONS_COLLECTION)
         texts = chunks + [jd_text]
         vectors = embed_text(texts)
+        logger = logging.getLogger("uvicorn")
+        logger.info(
+            "RAG retrieval start: chunk_count=%d total_queries=%d top_k_per_search=%d",
+            len(chunks),
+            len(vectors),
+            TOP_K_PER_SEARCH,
+        )
 
         best = {}
-        for vec in vectors:
-            for hit in store.search_questions(vec, top_k=TOP_K_PER_SEARCH):
-                qid = hit["id"]
+        for i, vec in enumerate(vectors, start=1):
+            hits = store.search_questions(vec, top_k=TOP_K_PER_SEARCH)
+            logger.info("RAG retrieval query %d/%d: hits=%d", i, len(vectors), len(hits))
+            for hit in hits:
+                qid = normalize_question_id(hit.get("id"))
+                if not qid:
+                    continue
                 if qid not in best or hit["score"] > best[qid]["score"]:
-                    best[qid] = hit
+                    best[qid] = {**hit, "id": qid}
+
+        logger.info("RAG retrieval dedupe: unique_questions=%d", len(best))
 
         top = sorted(best.values(), key=lambda h: h["score"], reverse=True)[:FINAL_QUESTIONS]
+        logger.info(
+            "RAG retrieval final selection: selected_for_generation=%d cap=%d",
+            len(top),
+            FINAL_QUESTIONS,
+        )
         return RetrievedQuestions(questions=top)
 
 
@@ -196,6 +143,10 @@ async def rag_interview(ctx: inngest.Context):
     jd_text = ctx.event.data["jd_text"]
     found = await ctx.step.run("retrieve", lambda: _retrieve(resume.chunks, jd_text),
                                output_type=RetrievedQuestions)
+    logging.getLogger("uvicorn").info(
+        "RAG prompt bank: questions_passed_to_gpt=%d",
+        len(found.questions),
+    )
 
     # ---- step 5: write the interview from the retrieved questions ----
     bank_block = "\n".join(f"[{q.id}] {q.question}" for q in found.questions)
@@ -217,7 +168,7 @@ async def rag_interview(ctx: inngest.Context):
         "write_interview",
         adapter=adapter,
         body={
-            "max_tokens": 13000,
+            "max_tokens": 16000,
             "temperature": 0.4,
             "response_format": {"type": "json_object"},
             "messages": [
@@ -238,10 +189,19 @@ async def rag_interview(ctx: inngest.Context):
 
     content = response["choices"][0]["message"]["content"]
     interview = Interview.model_validate(json.loads(content))
+    logger = logging.getLogger("uvicorn")
+    logger.info("RAG generation: gpt_questions=%d", len(interview.questions))
 
     # grounding check: drop anything not based on a retrieved question
-    retrieved_ids = {q.id for q in found.questions}
-    grounded = [q for q in interview.questions if q.source_id.strip("[] ") in retrieved_ids]
+    retrieved_ids = {normalize_question_id(q.id) for q in found.questions}
+    grounded = [q for q in interview.questions if normalize_question_id(q.source_id) in retrieved_ids]
+    logger.info(
+        "RAG grounding: retrieved_ids=%d generated=%d grounded=%d dropped=%d",
+        len(retrieved_ids),
+        len(interview.questions),
+        len(grounded),
+        len(interview.questions) - len(grounded),
+    )
     return {
         "questions": [q.model_dump() for q in grounded],
         "dropped": len(interview.questions) - len(grounded),
@@ -251,4 +211,4 @@ app = FastAPI()
 
 # Every function must be listed here or Inngest won't see it.
 # After editing: restart uvicorn, then check the dashboard lists "RAG: ingest questions".
-inngest.fast_api.serve(app, inngest_client, [rag_ingest_questions, rag_ingest_pdf, rag_query_pdf_ai,rag_interview])
+inngest.fast_api.serve(app, inngest_client, [rag_ingest_questions, rag_interview])

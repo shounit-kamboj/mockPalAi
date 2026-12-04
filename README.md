@@ -105,7 +105,6 @@ Then open the Streamlit page, upload a resume PDF, paste a job description and c
 - **Grounding is checked by ID, not by meaning.** The code makes sure every generated question points to a retrieved bank question. It doesn't check that the rewritten wording stays faithful to the original.
 - **Polling.** The UI checks the run status every 0.5 seconds and gives up after 120 seconds. If a step fails, Inngest retries it, and the page can time out before the run finishes.
 - **Bank quality.** The bank is mostly technical (web and backend heavy), with fewer behavioural questions. Some near-duplicates remain because of spelling variants (e.g. "React" vs "ReactJS").
-- **Leftover code.** `main.py` still contains the PDF Q&A functions from the earlier version of this project (`rag/pdf_ingest`, `rag/query_pdf_ai`).
 
 ## Next steps
 
