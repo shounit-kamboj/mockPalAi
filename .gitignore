@@ -15,3 +15,4 @@ uploads/
 .DS_Store
 ./idea
 qdrant_storage/
+interview_results
