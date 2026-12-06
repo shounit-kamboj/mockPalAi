@@ -265,7 +265,7 @@ def main():
     final = [r for r, k in zip(uniq, keep) if k]
 
     if REPORT:
-        import random
+        import checker
         random.seed(1)
         bands = defaultdict(list)
         for v, a, b in pairs:

@@ -1,6 +1,7 @@
 import logging
 import os
 import json
+import math
 from pathlib import Path
 
 import inngest
@@ -44,14 +45,154 @@ RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 # How many questions to embed + upsert per Inngest step.
 BATCH_SIZE = 200
 QUESTIONS_COLLECTION = "questions"
-TOP_K_PER_SEARCH = 10
+
+# Retrieval settings.
+TOP_K_PER_SEARCH = 5          # per resume chunk
+JD_PER_QUERY_TOP_K = 30       # JD candidate pool per split query
+RESUME_QUESTION_LIMIT = 15    # resume-derived questions
+JD_QUESTION_LIMIT = 15        # JD-derived questions
 FINAL_QUESTIONS = 30
+MMR_LAMBDA = 0.7
 
 
 def normalize_question_id(raw_id: str | None) -> str:
     if raw_id is None:
         return ""
     return str(raw_id).strip().strip("[]").strip()
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    """Pure-Python cosine similarity, safe for zero-length / missing vectors."""
+    if not a or not b:
+        return 0.0
+
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+
+    for x, y in zip(a, b):
+        dot += x * y
+        norm_a += x * x
+        norm_b += y * y
+
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+
+    return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
+
+
+def split_jd_into_queries(jd_text: str) -> list[str]:
+    """
+    Split a JD into per-topic query strings.
+
+    - Short JDs (< 500 chars) that look like a comma/newline list get split.
+    - Real prose JDs (long) are returned as a single query.
+    - Always returns at least one non-empty query if input is non-empty.
+    """
+    if not jd_text:
+        return []
+
+    if len(jd_text) > 1000:
+        return [jd_text]
+
+    raw_parts = (
+        jd_text.replace("\n", ",")
+        .replace(";", ",")
+        .replace("•", ",")
+        .replace("·", ",")
+        .split(",")
+    )
+
+    parts = [p.strip(" .\t-*") for p in raw_parts]
+    parts = [p for p in parts if len(p) >= 3]
+
+    return parts or [jd_text]
+
+
+def mmr_select(
+        candidates: list[dict],
+        limit: int,
+        lambda_: float = MMR_LAMBDA,
+) -> list[dict]:
+    """
+    Maximal Marginal Relevance selection.
+
+    `candidates` are Qdrant hit dicts with at least:
+        - "id": normalized question id
+        - "score": Qdrant similarity
+        - "question": question text (from payload)
+
+    Returns up to `limit` candidates ordered by selection.
+    """
+    if not candidates or limit <= 0:
+        return []
+
+    # Normalize relevance scores into [0, 1].
+    scores = [float(c.get("score", 0.0)) for c in candidates]
+    min_score = min(scores)
+    max_score = max(scores)
+    span = max_score - min_score
+
+    def norm_relevance(score: float) -> float:
+        if span <= 0.0:
+            return 0.0
+        return (score - min_score) / span
+
+    # Pre-embed candidate question text (single batched call).
+    texts = [str(c.get("question", "")) for c in candidates]
+    try:
+        embeddings = embed_text(texts)
+    except Exception as exc:
+        logger.warning(
+            "MMR embedding failed, falling back to relevance ordering: %s",
+            exc,
+        )
+        ordered = sorted(candidates, key=lambda c: c.get("score", 0.0), reverse=True)
+        return ordered[:limit]
+
+    if len(embeddings) != len(candidates):
+        logger.warning(
+            "MMR embedding count mismatch: candidates=%d embeddings=%d",
+            len(candidates),
+            len(embeddings),
+        )
+        ordered = sorted(candidates, key=lambda c: c.get("score", 0.0), reverse=True)
+        return ordered[:limit]
+
+    selected_indices: list[int] = []
+    selected_vectors: list[list[float]] = []
+    remaining = list(range(len(candidates)))
+
+    while remaining and len(selected_indices) < limit:
+        best_idx = None
+        best_mmr = -float("inf")
+
+        for idx in remaining:
+            relevance = norm_relevance(scores[idx])
+
+            if selected_vectors:
+                max_sim = 0.0
+                for sel_vec in selected_vectors:
+                    sim = cosine_similarity(embeddings[idx], sel_vec)
+                    if sim > max_sim:
+                        max_sim = sim
+            else:
+                max_sim = 0.0
+
+            mmr = lambda_ * relevance - (1.0 - lambda_) * max_sim
+
+            if mmr > best_mmr:
+                best_mmr = mmr
+                best_idx = idx
+
+        if best_idx is None:
+            break
+
+        selected_indices.append(best_idx)
+        selected_vectors.append(embeddings[best_idx])
+        remaining.remove(best_idx)
+
+    return [candidates[i] for i in selected_indices]
 
 
 # =====================================================================================
@@ -165,35 +306,29 @@ async def rag_interview(ctx: inngest.Context):
 
         store = QdrantStorage(collection=QUESTIONS_COLLECTION)
 
-        # Only embed the JD if it contains actual text.
-        texts = chunks.copy()
+        # -----------------------------------------------------------------
+        # 1. Resume retrieval: embed each chunk, search, dedupe by id
+        # -----------------------------------------------------------------
 
-        if jd_text:
-            texts.append(jd_text)
+        resume_best: dict[str, dict] = {}
 
-        vectors = embed_text(texts)
+        resume_vectors = embed_text(chunks) if chunks else []
 
         logger.info(
-            "RAG retrieval start: resume_chunks=%d jd_provided=%s total_queries=%d top_k_per_search=%d",
-            len(chunks),
-            bool(jd_text),
-            len(vectors),
-            TOP_K_PER_SEARCH,
+            "Resume retrieval started: chunks=%d",
+            len(resume_vectors),
         )
 
-        best = {}
-
-        # Search Qdrant once for each resume chunk and, if available, the JD.
-        for i, vec in enumerate(vectors, start=1):
+        for i, vec in enumerate(resume_vectors, start=1):
             hits = store.search_questions(
                 vec,
                 top_k=TOP_K_PER_SEARCH,
             )
 
             logger.info(
-                "RAG retrieval query %d/%d: hits=%d",
+                "Resume retrieval query %d/%d: hits=%d",
                 i,
-                len(vectors),
+                len(resume_vectors),
                 len(hits),
             )
 
@@ -203,31 +338,207 @@ async def rag_interview(ctx: inngest.Context):
                 if not qid:
                     continue
 
-                if qid not in best or hit["score"] > best[qid]["score"]:
-                    best[qid] = {
+                if (
+                        qid not in resume_best
+                        or hit["score"] > resume_best[qid]["score"]
+                ):
+                    resume_best[qid] = {
                         **hit,
                         "id": qid,
                     }
 
-        logger.info(
-            "RAG retrieval dedupe: unique_questions=%d",
-            len(best),
-        )
-
-        # Keep the highest-scoring unique questions.
-        top = sorted(
-            best.values(),
+        resume_candidates = sorted(
+            resume_best.values(),
             key=lambda h: h["score"],
             reverse=True,
-        )[:FINAL_QUESTIONS]
-
-        logger.info(
-            "RAG retrieval final selection: selected_for_generation=%d cap=%d",
-            len(top),
-            FINAL_QUESTIONS,
         )
 
-        return RetrievedQuestions(questions=top)
+        logger.info(
+            "Resume retrieval unique candidates: %d",
+            len(resume_candidates),
+        )
+
+        # Shortlist: 3 × number_of_resume_chunks
+        shortlist_size = max(0, 3 * len(resume_vectors))
+        resume_shortlist = resume_candidates[:shortlist_size]
+
+        logger.info(
+            "Resume shortlist size: %d (requested=%d)",
+            len(resume_shortlist),
+            shortlist_size,
+        )
+
+        # MMR select up to RESUME_QUESTION_LIMIT
+        resume_selected = mmr_select(
+            resume_shortlist,
+            limit=RESUME_QUESTION_LIMIT,
+            lambda_=MMR_LAMBDA,
+        )
+
+        logger.info(
+            "Resume MMR selected: %d",
+            len(resume_selected),
+        )
+
+        # Fallback: fill remaining slots from highest-ranked unused candidates
+        fallback_added = 0
+
+        if len(resume_selected) < RESUME_QUESTION_LIMIT:
+            used_ids = {normalize_question_id(q["id"]) for q in resume_selected}
+
+            for cand in resume_candidates:
+                if len(resume_selected) >= RESUME_QUESTION_LIMIT:
+                    break
+
+                qid = normalize_question_id(cand.get("id"))
+                if not qid or qid in used_ids:
+                    continue
+
+                resume_selected.append(cand)
+                used_ids.add(qid)
+                fallback_added += 1
+
+        logger.info(
+            "Resume fallback added: %d (final resume count=%d)",
+            fallback_added,
+            len(resume_selected),
+        )
+
+        resume_selected_ids = {
+            normalize_question_id(q["id"]) for q in resume_selected
+        }
+
+        # -----------------------------------------------------------------
+        # 2. JD retrieval: multi-query split, dedupe, exclude resume IDs,
+        #    then MMR for diversity within the JD side.
+        # -----------------------------------------------------------------
+
+        jd_selected: list[dict] = []
+
+        if jd_text:
+            logger.info("JD retrieval started")
+
+            jd_queries = split_jd_into_queries(jd_text)
+
+            logger.info(
+                "JD split into %d queries: %r",
+                len(jd_queries),
+                jd_queries,
+            )
+
+            jd_best: dict[str, dict] = {}
+
+            for query in jd_queries:
+                jd_vector = embed_text([query])[0]
+                hits = store.search_questions(
+                    jd_vector,
+                    top_k=JD_PER_QUERY_TOP_K,
+                )
+
+                logger.info(
+                    "JD query %r: hits=%d",
+                    query,
+                    len(hits),
+                )
+
+                for hit in hits:
+                    qid = normalize_question_id(hit.get("id"))
+
+                    if not qid:
+                        continue
+
+                    if (
+                            qid not in jd_best
+                            or hit["score"] > jd_best[qid]["score"]
+                    ):
+                        jd_best[qid] = {
+                            **hit,
+                            "id": qid,
+                        }
+
+            jd_candidates = sorted(
+                jd_best.values(),
+                key=lambda h: h["score"],
+                reverse=True,
+            )
+
+            logger.info(
+                "JD unique candidates retrieved (multi-query): %d",
+                len(jd_candidates),
+            )
+
+            # Exclude IDs already selected for resume
+            jd_filtered = [
+                c for c in jd_candidates
+                if normalize_question_id(c["id"]) not in resume_selected_ids
+            ]
+
+            excluded = len(jd_candidates) - len(jd_filtered)
+
+            logger.info(
+                "JD candidates excluded due to resume overlap: %d",
+                excluded,
+            )
+
+            # MMR for diversity within the JD side.
+            jd_selected = mmr_select(
+                jd_filtered,
+                limit=JD_QUESTION_LIMIT,
+                lambda_=MMR_LAMBDA,
+            )
+
+            logger.info(
+                "JD questions selected (after MMR): %d",
+                len(jd_selected),
+            )
+
+            if len(jd_selected) < JD_QUESTION_LIMIT:
+                logger.warning(
+                    "JD retrieval shortage: selected=%d target=%d",
+                    len(jd_selected),
+                    JD_QUESTION_LIMIT,
+                )
+
+        else:
+            logger.info(
+                "JD retrieval skipped: no job description provided"
+            )
+
+        # -----------------------------------------------------------------
+        # 3. Final combine + dedupe by ID (defensive safeguard)
+        # -----------------------------------------------------------------
+
+        selected: list[dict] = []
+        selected_ids: set[str] = set()
+
+        for q in resume_selected + jd_selected:
+            qid = normalize_question_id(q.get("id"))
+            if not qid or qid in selected_ids:
+                continue
+            selected.append(q)
+            selected_ids.add(qid)
+
+        logger.info(
+            (
+                "RAG retrieval merged: "
+                "resume_selected=%d jd_selected=%d final_selected=%d"
+            ),
+            len(resume_selected),
+            len(jd_selected),
+            len(selected),
+        )
+
+        if len(selected) < FINAL_QUESTIONS:
+            logger.warning(
+                "Retrieval shortage: final_selected=%d target=%d "
+                "(resume_available=%d jd_available=%d)",
+                len(selected),
+                FINAL_QUESTIONS,
+                len(resume_candidates),
+                len(jd_selected),
+            )
+
+        return RetrievedQuestions(questions=selected)
 
     # -------------------------------------------------------------------------
     # Step 1: Load resume
@@ -258,10 +569,11 @@ async def rag_interview(ctx: inngest.Context):
 
     # -------------------------------------------------------------------------
     # Step 3: Retrieve relevant question-bank questions
+    # Step renamed to "retrieve_v3" to bypass Inngest caching.
     # -------------------------------------------------------------------------
 
     found = await ctx.step.run(
-        "retrieve",
+        "retrieve_v3",
         lambda: _retrieve(resume.chunks, jd_text or None),
         output_type=RetrievedQuestions,
     )
@@ -292,21 +604,37 @@ async def rag_interview(ctx: inngest.Context):
             "Use the candidate's resume and the question bank to determine relevance.\n\n"
         )
 
+    expected_count = len(found.questions)
+
     user_content = (
+        f"Generate exactly {expected_count} interview questions.\n\n"
+
+        "STRICT REQUIREMENTS:\n"
+        "1. Generate exactly ONE tailored question for EVERY question in the question bank.\n"
+        "2. Do NOT select, rank, filter, or omit any bank questions.\n"
+        "3. Do NOT stop after generating 10 questions.\n"
+        "4. Every bank question must produce exactly one output question.\n"
+        "5. Preserve every original source_id exactly as provided.\n"
+        "6. Each source_id must appear exactly once.\n"
+        "7. Keep each generated question to one or two sentences and under 40 words.\n"
+        "8. Tailor questions using the resume and job description where relevant.\n"
+        "9. Do not invent experience or claim the candidate has used technologies "
+        "not mentioned in their resume.\n\n"
+
         f"{job_description_block}"
         "CANDIDATE RESUME:\n"
         f"{resume.full_text}\n\n"
-        "BANK QUESTIONS (id in brackets):\n"
+        "QUESTION BANK (id in brackets):\n"
         f"{bank_block}\n\n"
-        "For each bank question, write one interview question tailored to this candidate's "
-        "resume and this role. Keep each question to one or two sentences (under 40 words). "
-        "Keep each id exactly as given. Return JSON only, in this shape:\n"
+
+        "Return valid JSON only, using exactly this structure:\n"
         '{"questions": [{"source_id": "<id>", "question": "<tailored question>"}]}'
     )
 
     logger.info(
-        "RAG prompt built: bank_questions=%d resume_chars=%d jd_chars=%d",
+        "RAG prompt built: bank_questions=%d expected_outputs=%d resume_chars=%d jd_chars=%d",
         len(found.questions),
+        expected_count,
         len(resume.full_text),
         len(jd_text),
     )
@@ -331,25 +659,33 @@ async def rag_interview(ctx: inngest.Context):
                 {
                     "role": "system",
                     "content": (
+                        "QUESTION GENERATION: "
+                        "You must generate exactly one interview question for every "
+                        "question-bank entry supplied by the user. "
+                        "Never omit, filter, rank, or select only a subset of the entries. "
+                        "Never stop early. Every source ID must appear exactly once. "
+
                         "QUESTION DIVERSITY AND QUALITY: "
-                        "Select questions from a broad range of relevant question-bank entries. "
-                        "Do not repeatedly select questions that assess the same underlying concept. "
-                        "Each question must assess a meaningfully different skill, concept, or area of knowledge. "
-                        "Do not generate multiple variations of the same question simply to reach the required question count. "
-                        "Use a source question ID only once unless there are genuinely distinct ways to assess its underlying concept. "
-                        "Prioritize coverage across different relevant technical areas rather than generating many questions about one topic. "
+                        "Keep each question meaningfully distinct. "
+                        "Avoid repetitive questions that assess the same underlying concept. "
+                        "Preserve the intent of each original question while tailoring its wording. "
 
                         "TECHNICAL ACCURACY: "
                         "Ensure that every question is technically accurate and conceptually coherent. "
-                        "Do not combine technologies, languages, or concepts that have fundamentally different implementations or meanings just to create a personalized question. "
+                        "Do not combine technologies, languages, or concepts that have fundamentally "
+                        "different implementations or meanings just to create a personalized question. "
                         "For example, do not treat Java references as equivalent to C pointers. "
-                        "Never attribute experience with a technology, architecture, scale of application, or engineering practice to the candidate unless explicitly supported by the resume. "
-                        "When asking about an unfamiliar technology, frame it as a knowledge or hypothetical question rather than claiming the candidate has experience with it. "
+                        "Never attribute experience with a technology, architecture, scale of application, "
+                        "or engineering practice to the candidate unless explicitly supported by the resume. "
+                        "When asking about an unfamiliar technology, frame it as a knowledge or hypothetical "
+                        "question rather than claiming the candidate has experience with it. "
 
                         "PERSONALIZATION: "
                         "Personalization is optional, not mandatory. "
-                        "A technically accurate and relevant question without a resume connection is better than a personalized question based on an inaccurate assumption. "
-                        "Do not insert project names, technologies, or implementation details into a question unless the connection is supported by the resume and makes technical sense. "
+                        "A technically accurate and relevant question without a resume connection is better "
+                        "than a personalized question based on an inaccurate assumption. "
+                        "Do not insert project names, technologies, or implementation details into a question "
+                        "unless the connection is supported by the resume and makes technical sense. "
                     ),
                 },
                 {
@@ -370,10 +706,25 @@ async def rag_interview(ctx: inngest.Context):
         json.loads(content)
     )
 
+    generated_count = len(interview.questions)
+
     logger.info(
         "RAG generation: gpt_questions=%d",
-        len(interview.questions),
+        generated_count,
     )
+
+    logger.info(
+        "RAG generation validation: expected=%d generated=%d",
+        expected_count,
+        generated_count,
+    )
+
+    if generated_count != expected_count:
+        logger.warning(
+            "GPT returned an unexpected number of questions: expected=%d generated=%d",
+            expected_count,
+            generated_count,
+        )
 
     # -------------------------------------------------------------------------
     # Step 7: Grounding check

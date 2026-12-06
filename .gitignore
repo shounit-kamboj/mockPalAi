@@ -16,3 +16,4 @@ uploads/
 ./idea
 qdrant_storage/
 interview_results
+checker.py
