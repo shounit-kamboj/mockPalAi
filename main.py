@@ -53,16 +53,24 @@ RESUME_QUESTION_LIMIT = 15    # resume-derived questions
 JD_QUESTION_LIMIT = 15        # JD-derived questions
 FINAL_QUESTIONS = 30
 MMR_LAMBDA = 0.7
+JD_SPLIT_MAX_CHARS = 1000     # JDs longer than this are kept as a single query
 
 
 def normalize_question_id(raw_id: str | None) -> str:
+    """Return a clean string id: stripped of whitespace and surrounding [ ] brackets.
+
+    Returns "" for None so callers can skip missing ids with a simple truthiness check.
+    """
     if raw_id is None:
         return ""
     return str(raw_id).strip().strip("[]").strip()
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
-    """Pure-Python cosine similarity, safe for zero-length / missing vectors."""
+    """Pure-Python cosine similarity, safe for zero-length / missing vectors.
+
+    Returns 0.0 if either vector is empty or has zero magnitude.
+    """
     if not a or not b:
         return 0.0
 
@@ -85,14 +93,18 @@ def split_jd_into_queries(jd_text: str) -> list[str]:
     """
     Split a JD into per-topic query strings.
 
-    - Short JDs (< 500 chars) that look like a comma/newline list get split.
-    - Real prose JDs (long) are returned as a single query.
-    - Always returns at least one non-empty query if input is non-empty.
+    - JDs longer than JD_SPLIT_MAX_CHARS (1,000 characters) are treated as prose
+      and returned as a single query.
+    - Shorter JDs are split on newlines, commas, semicolons and bullets, so a
+      pasted skills list becomes one query per skill. Fragments under 3
+      characters are dropped.
+    - Returns [] for empty input; otherwise at least one non-empty query
+      (the whole text, if splitting leaves nothing).
     """
     if not jd_text:
         return []
 
-    if len(jd_text) > 1000:
+    if len(jd_text) > JD_SPLIT_MAX_CHARS:
         return [jd_text]
 
     raw_parts = (
@@ -117,12 +129,23 @@ def mmr_select(
     """
     Maximal Marginal Relevance selection.
 
+    Greedily picks the candidate with the highest
+        lambda_ * relevance - (1 - lambda_) * max_similarity_to_already_selected
+    where relevance is the Qdrant score min-max normalized to [0, 1] across the
+    candidates, and similarity is the cosine similarity between question embeddings.
+
     `candidates` are Qdrant hit dicts with at least:
         - "id": normalized question id
         - "score": Qdrant similarity
         - "question": question text (from payload)
+    and optionally:
+        - "vector": the question's stored embedding. If every candidate has one,
+          it is reused; otherwise all candidates are re-embedded with embed_text.
 
-    Returns up to `limit` candidates ordered by selection.
+    If embedding fails or returns the wrong count, falls back to plain
+    relevance ordering.
+
+    Returns up to `limit` candidates in selection order.
     """
     if not candidates or limit <= 0:
         return []
@@ -138,17 +161,20 @@ def mmr_select(
             return 0.0
         return (score - min_score) / span
 
-    # Pre-embed candidate question text (single batched call).
-    texts = [str(c.get("question", "")) for c in candidates]
-    try:
-        embeddings = embed_text(texts)
-    except Exception as exc:
-        logger.warning(
-            "MMR embedding failed, falling back to relevance ordering: %s",
-            exc,
-        )
-        ordered = sorted(candidates, key=lambda c: c.get("score", 0.0), reverse=True)
-        return ordered[:limit]
+    # Reuse the vectors Qdrant already stored; only embed if any are missing.
+    if all(c.get("vector") for c in candidates):
+        embeddings = [c["vector"] for c in candidates]
+    else:
+        texts = [str(c.get("question", "")) for c in candidates]
+        try:
+            embeddings = embed_text(texts)
+        except Exception as exc:
+            logger.warning(
+                "MMR embedding failed, falling back to relevance ordering: %s",
+                exc,
+            )
+            ordered = sorted(candidates, key=lambda c: c.get("score", 0.0), reverse=True)
+            return ordered[:limit]
 
     if len(embeddings) != len(candidates):
         logger.warning(
@@ -205,6 +231,11 @@ def mmr_select(
     trigger=inngest.TriggerEvent(event="rag/questions_ingest"),
 )
 async def rag_ingest_questions(ctx: inngest.Context):
+    """Load the question bank JSON, then embed and upsert it into Qdrant in batches.
+
+    One Inngest step loads the file; one step per BATCH_SIZE questions embeds and
+    upserts, so a failed batch retries on its own without redoing the others.
+    """
 
     def _load(ctx: inngest.Context) -> RagQuestions:
         json_path = ctx.event.data["file_path"]
@@ -275,6 +306,21 @@ async def rag_ingest_questions(ctx: inngest.Context):
     trigger=inngest.TriggerEvent(event="rag/interview_start"),
 )
 async def rag_interview(ctx: inngest.Context):
+    """Build a tailored mock interview from a resume PDF and an optional job description.
+
+    Event data: request_id, resume_path, and optionally jd_text.
+
+    Steps:
+      1. load_resume   - read the PDF and split it into chunks.
+      2. retrieve      - pick up to RESUME_QUESTION_LIMIT questions from the resume
+                         and up to JD_QUESTION_LIMIT from the JD (MMR on each side,
+                         no overlap between them).
+      3. write_interview - gpt-4o-mini rewrites each retrieved question for the
+                         candidate, returning one question per source_id.
+      4. grounding check - drop any output whose source_id was not retrieved.
+      5. write the result to interview_results/<request_id>.json, which the
+         Streamlit app polls.
+    """
 
     # Unique ID supplied by Streamlit for this interview request.
     request_id = ctx.event.data["request_id"]
@@ -303,6 +349,17 @@ async def rag_interview(ctx: inngest.Context):
             chunks: list[str],
             jd_text: str | None,
     ) -> RetrievedQuestions:
+        """Select questions from the bank for this resume and optional JD.
+
+        Resume side: search top-k per resume chunk, keep each question's best
+        score, shortlist 3x the chunk count, then MMR down to RESUME_QUESTION_LIMIT.
+        JD side: search top-k per JD query, drop questions already chosen for the
+        resume, then MMR down to JD_QUESTION_LIMIT.
+
+        Searches request each question's stored vector so MMR does not have to
+        re-embed. The vector is dropped when the hits are converted to
+        RetrievedQuestions, so it never reaches the Inngest step output.
+        """
 
         store = QdrantStorage(collection=QUESTIONS_COLLECTION)
 
@@ -323,6 +380,7 @@ async def rag_interview(ctx: inngest.Context):
             hits = store.search_questions(
                 vec,
                 top_k=TOP_K_PER_SEARCH,
+                with_vectors=True,
             )
 
             logger.info(
@@ -433,6 +491,7 @@ async def rag_interview(ctx: inngest.Context):
                 hits = store.search_questions(
                     jd_vector,
                     top_k=JD_PER_QUERY_TOP_K,
+                    with_vectors=True,
                 )
 
                 logger.info(
@@ -569,11 +628,12 @@ async def rag_interview(ctx: inngest.Context):
 
     # -------------------------------------------------------------------------
     # Step 3: Retrieve relevant question-bank questions
-    # Step renamed to "retrieve_v3" to bypass Inngest caching.
+    # Inngest memoizes steps by name, so the name is bumped (retrieve_v4) when
+    # the retrieval logic changes, to avoid replaying older saved output.
     # -------------------------------------------------------------------------
 
     found = await ctx.step.run(
-        "retrieve_v3",
+        "retrieve_v4",
         lambda: _retrieve(resume.chunks, jd_text or None),
         output_type=RetrievedQuestions,
     )
